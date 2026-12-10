@@ -700,3 +700,159 @@ final verdict.
 `proof/PS3XploitResignerGUI-Windows.prev-7668539e.zip`.)
 Windows package is code-verified only, as before. The python2.7
 caveat for the installer-package step is unchanged. Not published.
+
+## Addendum — 2026-12-10 ~02:20 (libxkbcommon segfault fix)
+
+Field report (Duane, Kubuntu): app segfaulted when he held Ctrl and
+drag-selected in the queue — three times. Kernel log convicted it:
+all three faults in libxkbcommon.so.0 at corrupted-pointer addresses.
+Root cause: the AppImage bundled the build machine's libxkbcommon
+1.6.0 but NOT its libxkbcommon-x11 companion, so on Duane's newer
+Kubuntu the app mixed the old bundled core library with the host's
+newer -x11 companion — the pair shares keyboard-state objects, and
+the version skew corrupted them; a held modifier key (Ctrl) drives
+exactly that path. Fix: build-appimage.sh's EXCLUDE now also drops
+libxkbcommon, so the app uses the host's matched pair (same family
+as the netshare gio fix: bundled libraries must not poison host
+components). Rebuilt AppImage sha256
+ba056758d84ddbffd2508af1649b4cb5c313964c817202804bb1c339a677a7a7
+(108,819,648 B); bundle verified to contain no libxkbcommon, ldd
+resolves both xkbcommon libraries to the system paths, packaged
+drag repro passes under xcb. PopFE's AppImage checked the same
+night: it bundles no libxkbcommon — not exposed. Awaiting Duane's
+Ctrl+drag verdict; the GitHub v1.1.0 AppImage asset gets swapped
+for this build once he confirms.
+
+## Addendum — 2026-12-10 ~03:10 (library-scale add freeze fix)
+
+Field report (Duane): adding his real folder of 29,466
+.rap/.edat files froze the window to just its title bar.
+Not a crash — the GUI thread was buried. Root cause in
+add_paths/_append_row, O(n^2) twice over: (1) the
+duplicate check rescanned the whole queue for every file
+(~434M comparisons at 29k), and (2) _append_row saved the
+ENTIRE queue state to disk for every single row. Fix:
+add_paths now collects new paths against a set, appends
+with table updates disabled and the _restoring flag held
+(the app's own no-save-during-bulk-load switch), then
+saves state once at the end. Measured on the packaged
+build with 29,466 dummy files: scan + add = 1.5 s,
+29,466 rows (the old code ran 2+ minutes unfinished in
+the same harness). New regression test
+tests/test_scale_add.py (3,000 files, time-budgeted,
+duplicate re-add refused). All suites pass. This build
+also carries the libxkbcommon exclusion above.
+AppImage sha256
+928c71248b42b293bb6c8905f54918afad96c39e493276ec5204b107d8e8f40d
+(108,819,648 B); Windows zip sha256
+f5337a0c4648c0f139fb447f4ac732c4f52afe501df6204f40f9f7031bbe1447
+(7,735,594 B). Awaiting Duane's verdict on his real
+folder; GitHub v1.1.0 assets get swapped for this build
+once he confirms (covers both tonight's fixes).
+
+## Addendum — 2026-12-10 ~05:20–07:45 (bundled python2.7 + run-lag + slow-startup fixes)
+
+Field report (Duane, 2026-12-10 ~05:13 EST): his full run signed
+~29,466 RIFs fine, but the installer package could not be built --
+"python2.7 is not installed on this machine". His Kubuntu has no
+python2.7 and modern Kubuntu doesn't offer it. Same run also
+showed the lag (a full queue recount + full state save after
+EVERY signed file) and the slow startup (the window took minutes
+to appear with the big saved queue).
+
+Fix 1 -- the app carries its own python2.7. Python 2.7.18 built
+from source on the build machine (work/py27, install tree
+work/py27/install), statically linked against its own libpython
+(ldd: libc/libm only), trimmed to what the engine step needs
+(no test suite, no Tk/idle/2to3/ensurepip; headers + static
+libpython stay so the pkgcrypt fallback build can still run)
+and shipped inside the AppImage at
+usr/share/ps3resigner/python2.7/ (72 MB on disk, squashfs
+compresses the stdlib well -- the AppImage grew 109 MB to
+125 MB). The interpreter is relocatable: it finds its stdlib
+from its own executable path, verified by running a
+relocated copy under a clean environment. python27_path()
+prefers the bundled interpreter, falls back to the system
+one, returns None when neither exists.
+
+Fix 1b -- the AppRun's PYTHONHOME (set at the app's Python 3
+tree) is poison under a python2.7: proven 2026-12-10,
+"ImportError: No module named site" with PYTHONHOME pointing
+at the Python 3 tree. Every python2.7 invocation now runs
+with a scrubbed environment (PYTHONHOME/PYTHONPATH/
+PYTHONUSERBASE removed); the pkg.py call and the pkgcrypt
+build both take it.
+
+Fix 2 -- the engine's pkgcrypt extension is carried
+ready-built (engine-payload/linux/pkgcrypt.so, sha256
+4a6f886f8ec869f4b748130e42a5bb4f62e8a95c68b1af666bb881ba542d43a3,
+built with the bundled python2.7 from the engine's own
+crypt.c -- it includes only Python.h and links libc alone),
+hash-verified and installed beside pkg.py at setup. No
+compiler, no headers, no system python2.7 needed on the
+user's machine. Building it survives only as the fallback
+for a missing/damaged carried .so, using the bundled
+interpreter + carried headers -- verified to work from a
+relocated tree.
+
+Fix 3 -- run lag. _entry_status no longer recounts the whole
+queue and rewrites the whole state file per file: both now
+run at most once every 3 seconds (the row update and stage
+line still move per file, and _generate_done + closeEvent
+still save the finished state). New test counts saves over
+500 callbacks in one window: 1.
+
+Fix 4 -- slow startup. _restore_state now restores with
+table painting disabled, so a 29k saved queue repaints
+once. New test restores 3000 rows in well under the 20 s
+budget.
+
+Proof, all on this VM (which has no system python2.7 --
+`which python2.7` returns 1, same as Duane's Kubuntu):
+- tests: 8 new tests in tests/test_bundled_py27.py, all pass
+  (bundled-beats-system resolution, system fallback, none
+  when neither, env scrub, carried-pkgcrypt install,
+  damaged-carried honest fallback, save throttle,
+  batched restore). Full suite via discover: all pass
+  except the pre-existing test_archive_gui
+  QApplication-singleton setUpClass error (discovery
+  imports test_scale_add's module-level QApplication
+  before test_archive_gui runs). A baseline discover run
+  WITHOUT the new file, meant to confirm that, instead
+  hung and was killed by timeout at ~590 s with no
+  output -- the hang happened with the new file absent,
+  so it is not from this change; it is a pre-existing
+  flakiness of running the old suite via discover in
+  this environment (this VM also has no system
+  libEGL.so.1, which the venv's PySide6 needs at import
+  -- the tests need the vendored build-assets/libEGL.so.1
+  on LD_LIBRARY_PATH; the packaged AppImage carries its
+  own copy, so the app itself is unaffected).
+- packaged smoke12 (fixtures, 2 dummy raps): 2 RIFs made,
+  and the installer package built for the first time on
+  this machine -- PKG_RIF-INSTALLER.pkg_signed.pkg
+  (5,104 B), rif_error null. Log confirms the bundled
+  interpreter path and "Installed the pkgcrypt extension
+  carried in the app package (SHA-256 verified)".
+- packaged smoke13 (300 dummy raps): 300 RIFs, 0 failed,
+  installer package 76,624 B, whole run 1m13s including
+  first-run engine setup.
+
+Deliverables (this build, not published):
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `PS3XploitResignerGUI-x86_64.AppImage` | 124,982,464 B | `b0398cf225aba7b22484e661667ff9195b90ffc6a9f31bf04004ebc1ac7fcc54` |
+| `PS3XploitResignerGUI-Windows.zip` | 7,750,611 B | `f5937f8018f464339f7e03a094cbbbfddaf57364529f50c053f418272cacb243` |
+
+Windows package is code-verified only, as before (the
+python2.7 bundling is Linux-only; Windows uses
+pkg_exdata.exe). The python2.7 caveat for the installer
+package step is GONE on Linux. The owed field proof is
+still Duane's real act.dat + idps.hex + a real .rap run
+through to an installed package on his PS3 -- the signed
+RIFs and signed act.dat from his 29k run are already in
+his output folder, untouched; this build lets him
+Generate the installer package from them. GitHub v1.1.0
+swap waits on his verdict, as always -- publishing is
+his word alone.

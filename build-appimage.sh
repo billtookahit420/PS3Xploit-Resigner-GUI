@@ -123,6 +123,30 @@ cp -r "$PROJ/src/PS3XploitResignerGUI/app" \
       "$APPDIR/usr/share/ps3resigner/app"
 cp "$PROJ/src/PS3XploitResignerGUI/README.md" \
    "$APPDIR/usr/share/ps3resigner/"
+# Bundled python2.7 (Linux): the app carries its own
+# interpreter so the engine's pkg.py step never asks the
+# host for one (Duane's Kubuntu has no python2.7 and
+# modern Kubuntu doesn't offer it -- field failure
+# 2026-12-10). Trimmed to what the engine step needs:
+# no test suite, no Tk/idle/2to3/ensurepip, but the
+# headers + static libpython stay so the pkgcrypt
+# fallback build can still run if the carried .so is
+# ever damaged. The interpreter is relocatable (it finds
+# its stdlib from its own executable path) and links
+# libc/libm only, so no ldd-closure entries are needed
+# for it.
+PY27_SRC="$PROJ/work/py27/install"
+PY27_DST="$APPDIR/usr/share/ps3resigner/python2.7"
+mkdir -p "$PY27_DST"
+cp -r "$PY27_SRC/bin" "$PY27_SRC/lib" "$PY27_SRC/include" \
+      "$PY27_DST/"
+rm -rf "$PY27_DST/lib/python2.7/test" \
+       "$PY27_DST/lib/python2.7/lib-tk" \
+       "$PY27_DST/lib/python2.7/idlelib" \
+       "$PY27_DST/lib/python2.7/lib2to3" \
+       "$PY27_DST/lib/python2.7/ensurepip"
+find "$PY27_DST" -name __pycache__ -type d \
+    -exec rm -rf {} + 2>/dev/null || true
 # The carried engine payload (bare-machine rule): the
 # pinned V3.0.0 source tarball + the ready-built, fully
 # static rifgen. The app hash-verifies both at first run

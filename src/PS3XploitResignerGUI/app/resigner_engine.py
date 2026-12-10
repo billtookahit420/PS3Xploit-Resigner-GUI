@@ -100,6 +100,10 @@ MAKE_CFLAGS_DYNAMIC = ("-pipe -fvisibility=hidden "
 #     vanilla (no zlib / zstd / entropy-provider extras) and
 #     linked FULLY STATIC -- `ldd` says "not a dynamic
 #     executable", so the host needs no libraries for it;
+#   * on Linux, a python2.7 interpreter (2.7.18, built
+#     from source, statically linked) plus the engine's
+#     pkgcrypt extension ready-built against it -- the
+#     package step runs with nothing from the host;
 #   * on Windows, upstream's own prebuilt rifgen exe from
 #     inside the pinned tarball, hash-verified the same way.
 # Every carried executable is verified against its pin
@@ -108,6 +112,31 @@ CARRIED_DIR = APP_DIR / "engine-payload"
 CARRIED_TARBALL = CARRIED_DIR / "ps3xploit-resigner-V3.0.0.tar.gz"
 CARRIED_RIFGEN = (CARRIED_DIR / "linux"
                   / "ps3xploit_rifgen_edatresign")
+# The engine's pkgcrypt C extension, built on the build
+# machine with the bundled python2.7 below (crypt.c only
+# includes Python.h -- the .so links against libc alone).
+# Carried ready-built so the package step never needs a
+# compiler on the user's machine; hash-verified before use.
+CARRIED_PKGCRYPT = (CARRIED_DIR / "linux" / "pkgcrypt.so")
+PKGCRYPT_SHA256 = ("4a6f886f8ec869f4b748130e42a5bb4f62e8a95"
+                   "c68b1af666bb881ba542d43a3")
+# Bundled python2.7 (Linux): the app package carries its
+# own python2.7 interpreter (2.7.18, built from source on
+# the build machine, statically linked against its own
+# libpython -- ldd shows libc/libm only) so the engine's
+# ps3py pkg.py step runs on a machine that has no
+# python2.7 at all. Duane's Kubuntu has none and modern
+# Kubuntu doesn't offer it (field failure 2026-12-10:
+# 29k RIFs signed fine, only the installer package could
+# not be built). Trimmed to what the engine step needs --
+# no test suite, no Tk/idle/2to3/ensurepip -- but the
+# headers and static libpython stay, so the pkgcrypt
+# fallback build below can still run if the carried .so
+# is ever damaged. Relocatable: the interpreter finds
+# its stdlib from its own executable path, verified by
+# running a relocated copy with a clean environment.
+BUNDLED_PY27_DIR = APP_DIR / "python2.7"
+BUNDLED_PY27_BIN = BUNDLED_PY27_DIR / "bin" / "python2.7"
 RIFGEN_SHA256 = ("fef64aa7d12ff2d0cfdf47ee3b090580f4655de"
                  "2316641eee6101f7579ef639c")
 WINDOWS_RIFGEN_SHA256 = ("970d4f807afa9de6baeb1fabe2741ea9"
@@ -181,7 +210,31 @@ def engine_ready():
 
 
 def python27_path():
+    """The python2.7 to run the engine's pkg.py with: the
+    interpreter carried in the app package first (the
+    bare-machine rule -- the user's machine is assumed to
+    have nothing installed), the system one as fallback,
+    None when neither exists."""
+    if not is_windows():
+        bundled = BUNDLED_PY27_BIN
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
     return shutil.which("python2.7")
+
+
+def py27_env():
+    """Environment for running the engine's python2.7 steps.
+    The AppRun / launcher sets PYTHONHOME at the app's own
+    Python 3 tree -- under a python2.7 that means 'no site
+    module at all' (proven 2026-12-10: ImportError: No
+    module named site with PYTHONHOME pointing at the
+    Python 3 tree). Strip the Python variables so the
+    interpreter finds its own stdlib, bundled or system."""
+    env = dict(os.environ)
+    for var in ("PYTHONHOME", "PYTHONPATH",
+                "PYTHONUSERBASE"):
+        env.pop(var, None)
+    return env
 
 
 def pkgcrypt_ready():
@@ -194,18 +247,21 @@ def pkgcrypt_ready():
 # subprocess helper
 
 def _run_stream(cmd, cwd, log, input_text=None, timeout=None,
-                proc_holder=None):
+                proc_holder=None, env=None):
     """Run a command, streaming merged output to log() line by
     line; returns the exit code. input_text (if given) is
     written to the child's stdin, which is then closed --
     the engine's tools wait for Enter presses, and the
     engine's own scripts feed them newlines the same way.
     proc_holder (a list) receives the Popen object so a
-    cancel can terminate it."""
+    cancel can terminate it. env (if given) replaces the
+    child's environment -- used for the python2.7 steps,
+    whose interpreter must not inherit the app's Python 3
+    variables (see py27_env)."""
     proc = subprocess.Popen(
         cmd, cwd=str(cwd), stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1)
+        text=True, bufsize=1, env=env)
     if proc_holder is not None:
         proc_holder.append(proc)
 
@@ -471,25 +527,55 @@ def ensure_engine(log=_noop):
         if not rifgen_path().is_file():
             if not _install_carried_rifgen(log):
                 _build_rifgen_linux(log)
-    if python27_path():
-        log("python2.7 found (%s) -- the RIF installer "
+    py27 = python27_path()
+    if py27:
+        log("python2.7 ready (%s) -- the RIF installer "
             "package step can run on this machine."
-            % python27_path())
+            % py27)
     else:
-        log("NOTE: python2.7 was not found on this machine. "
-            "The engine needs it for ONE step -- building "
-            "the RIF installer package. RAP files can still "
-            "be turned into RIFs and PKGs can still be "
-            "resigned without it, but the installer package "
-            "step will report this plainly when you Generate.")
+        log("NOTE: no python2.7 is available -- neither the "
+            "interpreter carried in the app package nor a "
+            "system one. The engine needs it for ONE step "
+            "-- building the RIF installer package. RAP "
+            "files can still be turned into RIFs and PKGs "
+            "can still be resigned without it, but the "
+            "installer package step will report this "
+            "plainly when you Generate.")
     return engine_ready()
 
 
+def _install_carried_pkgcrypt(log):
+    """Install the pkgcrypt extension carried in the
+    package (Linux). Returns True when the carried .so
+    verified against its pin and is in place beside
+    pkg.py. This is the normal path -- no compiler, no
+    headers, no system python2.7 needed on the user's
+    machine."""
+    if not CARRIED_PKGCRYPT.is_file():
+        return False
+    if _sha256_of(CARRIED_PKGCRYPT) != PKGCRYPT_SHA256:
+        log("The pkgcrypt extension carried in the app "
+            "package failed its SHA-256 check -- building "
+            "it instead.")
+        return False
+    shutil.copy2(CARRIED_PKGCRYPT,
+                 ps3py_dir() / "pkgcrypt.so")
+    log("Installed the pkgcrypt extension carried in the "
+        "app package (SHA-256 verified) -- no build "
+        "needed.")
+    return True
+
+
 def ensure_pkgcrypt(log=_noop):
-    """Build ps3py's pkgcrypt extension with python2.7 (the
+    """Make ps3py's pkgcrypt extension available (the
     script's own step), once. Returns (ok, reason). On
-    Windows the prebuilt pkg_exdata.exe is used instead and
-    this is always ok."""
+    Windows the prebuilt pkg_exdata.exe is used instead
+    and this is always ok. On Linux the extension carried
+    in the package is installed first; building it with
+    python2.7 survives only as the fallback for a missing
+    or damaged carried .so -- the build uses the bundled
+    interpreter and the headers carried with it, so it
+    still asks nothing of the host."""
     if is_windows():
         return (pkg_exdata_path().is_file(),
                 "" if pkg_exdata_path().is_file()
@@ -497,33 +583,41 @@ def ensure_pkgcrypt(log=_noop):
                      "engine download.")
     if (ps3py_dir() / "pkgcrypt.so").is_file():
         return True, ""
+    if _install_carried_pkgcrypt(log):
+        return True, ""
     py27 = python27_path()
     if not py27:
         return False, (
-            "python2.7 is not installed on this machine, and "
-            "the engine's package builder (ps3py pkg.py) "
-            "needs it. The RIF files themselves were "
-            "generated fine -- only the installer package "
-            "could not be built. Install python2.7 (with "
-            "its development headers) and Generate again, "
-            "or run the engine's resign_linux.sh on a "
-            "machine that has it.")
+            "No python2.7 is available on this machine -- "
+            "neither the interpreter carried in the app "
+            "package nor a system one -- and the engine's "
+            "package builder (ps3py pkg.py) needs it. The "
+            "RIF files themselves were generated fine -- "
+            "only the installer package could not be built. "
+            "Re-downloading the app package is the real "
+            "fix: it is supposed to carry its own "
+            "python2.7, so this only happens when that "
+            "carried copy is missing or damaged.")
     log("Building ps3py's pkgcrypt extension with "
         "python2.7 (one-time engine setup)...")
     try:
         rc = _run_stream([py27, "setup.py", "build"],
-                         ps3py_dir(), log, timeout=600)
+                         ps3py_dir(), log, timeout=600,
+                         env=py27_env())
     except Exception as e:  # noqa: BLE001
         return False, "pkgcrypt build failed: %s" % e
     built = sorted(ps3py_dir().glob("build/lib.*/pkgcrypt.so"))
     if rc != 0 or not built:
         return False, (
             "Building ps3py's pkgcrypt extension failed "
-            "(see the output above). It needs python2.7 "
-            "with its development headers (on Debian/Ubuntu "
-            "of the python2 era: python2.7-dev). The RIF "
-            "files themselves were generated fine -- only "
-            "the installer package could not be built.")
+            "(see the output above). The RIF files "
+            "themselves were generated fine -- only the "
+            "installer package could not be built. The app "
+            "package is supposed to carry a ready-built "
+            "extension so this build never has to happen; "
+            "it only runs when that carried copy is "
+            "missing or damaged, so re-downloading the app "
+            "package is the real fix.")
     shutil.copy2(built[0], ps3py_dir() / "pkgcrypt.so")
     log("pkgcrypt built and installed beside pkg.py.")
     return True, ""
@@ -739,7 +833,7 @@ class GenerateRunner:
                      "--contentid", RIF_PKG_CONTENTID,
                      str(scratch) + os.sep, str(pkg_out)],
                     ENGINE_DIR, log, timeout=900,
-                    proc_holder=self._procs)
+                    proc_holder=self._procs, env=py27_env())
         except Exception as e:  # noqa: BLE001
             summary["rif_error"] = (
                 "Building the installer package errored: %s"

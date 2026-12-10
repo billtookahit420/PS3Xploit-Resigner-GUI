@@ -300,6 +300,12 @@ class MainWindow(QMainWindow):
         self._smoke_cfg = None
         self._last_input_errors = []
         self._last_folder_note = None
+        # Throttle for the per-file status callback: the
+        # progress recount + full state save are O(n) each,
+        # so doing them per file is O(n^2) over a run
+        # (Duane's 29k field run, 2026-12-10). See
+        # _entry_status.
+        self._last_progress_save = 0.0
         self._apply_settings()
         self._restore_state()
         self._restore_session_log()
@@ -421,12 +427,21 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             return
         self._restoring = True
+        # Batch the repaint: inserting 29k rows one at a
+        # time with painting on is why the window took
+        # minutes to appear with a big saved queue (Duane's
+        # field run, 2026-12-10). Updates stay off until
+        # every row is in.
+        self.rap_table.setUpdatesEnabled(False)
+        self.pkg_table.setUpdatesEnabled(False)
         try:
             for entry in saved.get("raps", []):
                 self._restore_entry("rap", entry)
             for entry in saved.get("pkgs", []):
                 self._restore_entry("pkg", entry)
         finally:
+            self.rap_table.setUpdatesEnabled(True)
+            self.pkg_table.setUpdatesEnabled(True)
             self._restoring = False
         total = len(self.rap_entries) + len(self.pkg_entries)
         if total:
@@ -1025,6 +1040,20 @@ class MainWindow(QMainWindow):
                                idx + 1,
                                Path(entries[idx]["path"]).name,
                                text))
+        # The recount below scans every queue entry and the
+        # state save writes the whole queue to disk -- doing
+        # both on EVERY file is O(n^2) over a run, which is
+        # exactly the lag Duane felt through his 29k sign
+        # (2026-12-10: a recount + full save after each of
+        # 29,466 files). Throttle both to a few-second
+        # cadence; the row update and stage line above
+        # still move per file, and the final save in
+        # _generate_done (and on close) still captures the
+        # finished state, so nothing is ever lost.
+        now = time.monotonic()
+        if now - self._last_progress_save < 3.0:
+            return
+        self._last_progress_save = now
         finished = sum(
             1 for e in self.rap_entries + self.pkg_entries
             if e.get("status") in ("done", "failed",
