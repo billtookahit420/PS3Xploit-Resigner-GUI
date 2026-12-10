@@ -82,7 +82,7 @@ find "$APPDIR/usr/lib/python3.12" -name __pycache__ -type d \
 
 # Shared libraries: ldd closure of python + every bundled
 # PySide6 .so, minus the core glibc set every host provides.
-EXCLUDE='^(libc|libm|libdl|libpthread|librt|libresolv|libutil|ld-linux)'
+EXCLUDE='^(libc|libm|libdl|libpthread|librt|libresolv|libutil|ld-linux|libxkbcommon)'
 {
     ldd /usr/bin/python3.12
     find "$APPDIR/usr/lib/python3.12/site-packages/PySide6" \

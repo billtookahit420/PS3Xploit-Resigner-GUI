@@ -579,21 +579,42 @@ class MainWindow(QMainWindow):
         self._last_input_errors = []
         if queue == "rap":
             paths = self._expand_archive_inputs(paths)
-        added = 0
+        # Batch the add. The naive loop was O(n^2) twice
+        # over: the duplicate check rescanned the whole
+        # queue for every file, and _append_row saved the
+        # whole queue state to disk for every row. At real
+        # library scale (~29k files) that froze the window
+        # for minutes (Duane's field freeze, 2026-12-10).
+        # Now: membership is a set lookup, the table paints
+        # once at the end, and state is saved once.
+        known = {e["path"]
+                 for e in self._entries_for(queue)}
+        fresh = []
         for p in paths:
             p = str(p)
             if not p.lower().endswith(ext):
                 continue
-            if any(e["path"] == p
-                   for e in self._entries_for(queue)):
+            if p in known:
                 continue
-            self._append_row(queue, {"path": p,
-                                     "status": "queued"})
-            added += 1
-        if added:
-            self._set_stage("Queued %d file(s). Ready."
-                            % added)
-        return added
+            known.add(p)
+            fresh.append(p)
+        if not fresh:
+            return 0
+        table = self._table_for(queue)
+        was_restoring = self._restoring
+        self._restoring = True
+        table.setUpdatesEnabled(False)
+        try:
+            for p in fresh:
+                self._append_row(queue, {"path": p,
+                                         "status": "queued"})
+        finally:
+            table.setUpdatesEnabled(True)
+            self._restoring = was_restoring
+        self._save_state()
+        self._set_stage("Queued %d file(s). Ready."
+                        % len(fresh))
+        return len(fresh)
 
     def _scan_rap_folder(self, folder):
         """Every loose .rap and every .zip/.7z archive under
