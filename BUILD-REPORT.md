@@ -338,3 +338,365 @@ module was verified present inside both rebuilt
 packages. The same patch is specified for the family
 polish pass in
 `~/workspace/netshare-already-mounted-fix-2026-11-24.md`.
+
+---
+
+## Addendum — 2026-12-09: gio / bundled-libgio environment fix
+
+**Field failure.** Duane, browsing to a share from this
+app on his Kubuntu: "Could not mount
+smb://billtookahit420@192.168.0.102/PS3 ARCHIVE (gio
+said: gio: symbol lookup error: gio: undefined symbol:
+g_unix_mount_entry_get_options)" -- the mount never
+happened.
+
+**Cause.** AppRun exports `LD_LIBRARY_PATH` with the
+AppImage's bundled `usr/lib` first. `app/netshare.py`
+spawns the HOST's `gio` (for `gio mount` / `gio mount
+-l`) with the inherited environment, so the host gio
+loaded the AppImage's bundled `libgio-2.0.so.0` instead
+of the system one. The bundled libgio is older than the
+host's and lacks `g_unix_mount_entry_get_options`,
+which current host gio binaries require (verified on
+the AppDir copy: `nm -D` shows the symbol absent).
+The loader kills gio before it can do anything.
+
+**Fix (app/netshare.py only).** New `_host_env()`
+helper: copies `os.environ` and strips every
+`LD_LIBRARY_PATH` entry that lives inside the AppImage
+(entries starting with `$APPDIR`, and entries
+containing `/.mount_`), dropping the variable entirely
+when nothing remains. It is passed as `env=` to BOTH
+gio spawn sites: `_gio_mount`'s Popen and
+`_gio_list_smb_uris`'s subprocess.run. Mount logic,
+the pending-prompt credential handling, and everything
+else are untouched.
+
+**Proof.**
+
+- **Loader proof (recomp-node2, whose own gio needs
+  the missing symbol -- `nm -D /usr/bin/gio` shows it
+  referenced).** From the packaged AppImage, extracted:
+  with the raw env AppRun exports
+  (`LD_LIBRARY_PATH=<AppDir>/usr/lib`), `ldd
+  /usr/bin/gio` resolves libgio-2.0 into the AppImage
+  and `gio mount -l` dies with the EXACT field error
+  ("gio: symbol lookup error: gio: undefined symbol:
+  g_unix_mount_entry_get_options", exit 127). With the
+  scrubbed env produced by the packaged module's own
+  `_host_env()` (driven by the bundled python), the
+  helper drops `LD_LIBRARY_PATH` entirely, `ldd`
+  resolves libgio-2.0 to the system path
+  (`/usr/lib/x86_64-linux-gnu/libgio-2.0.so.0`), and
+  `gio mount -l` exits 0.
+- **Unit tests:** `tests/test_netshare.py` -- 5/5 pass
+  against the patched module, unmodified (the helper
+  needs no test hook; the stub-gio harness environment
+  passes through it unchanged).
+- **Packaged smoke (smoke6, this VM, fresh data dir,
+  extract-and-run, offscreen):** carried setup 0.3 s,
+  both dummy RAPs signed (`rifs_made: 2`), the
+  installer-package step stopped with the same plain
+  python2.7 reason as smoke4 (VM caveat, unchanged),
+  the dummy PKG failed honestly (engine exit -11,
+  partial output discarded), exit 0 -- smoke4's results
+  reproduced exactly.
+- The patched module is verified present inside both
+  rebuilt packages (`_host_env` + both call sites).
+
+**Deliverables (this fix).**
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `PS3XploitResignerGUI-x86_64.AppImage` | 104,518,848 B | `2eda9380ad9332b56304a55c86069732f67b7d9380bc4eca525d815cffa28bba` |
+| `PS3XploitResignerGUI-Windows.zip` | 7,734,054 B | `6d3728496c48b9c3e518663f34b226cd2a3cbc4bb5b7d9e4963dd768b8e82a37` |
+
+(Supersedes the 2026-11-24 build above: AppImage
+104,518,848 B / `119517df...`; Windows zip 7,733,562 B
+/ `88c6691f...`.) Windows package is code-verified
+only, as before. Not published.
+
+---
+
+## Addendum — 2026-12-09: .zip/.7z archive input
+
+**Duane's ask (2026-12-09):** "add zip/7z input to the
+resigner please" -- with the emphasis that his actual use
+case is pointing the picker at his NETWORK folder (mounted
+share) where the .raps sit zipped, instead of extracting by
+hand first. The pickers previously took loose files only;
+the only archive the app touched was its own engine
+tarball.
+
+**What changed.**
+
+- **New module `app/archive_input.py`**, mirroring the
+  sibling converter apps' archive handling (PopFE's
+  `popfe_engine.extract_archive`, Recomp Tools'
+  `discarchive.py`): `extract_archive()` unpacks a .zip/.7z
+  into a fresh folder under the LOCAL cache
+  (`cache/archive-scratch/`, PopFE's stem+path-hash naming,
+  left in place for the session -- queue entries point into
+  it). The source archive is only ever read; extraction
+  never happens beside it, so an archive picked from a
+  mounted share is unpacked onto local disk, not back onto
+  the share. .zip is stdlib zipfile, member by member with
+  PopFE's zip-slip guard. .7z is py7zr (bundled, below),
+  with the system 7z tool as fallback (Recomp Tools
+  pattern). Failures raise `ArchiveError` with a plain
+  message; partial extractions are removed.
+- **`main.py`:** the RAP queue's Add Files picker now
+  accepts `*.rap *.zip *.7z`; `add_paths()` expands
+  archives for the RAP queue (every .rap inside, at any
+  depth, is queued from scratch). The act.dat / idps.hex
+  pickers accept archives too, via the new
+  `_set_console_file()`: an archive pick is extracted and
+  the named file inside (found at any depth) becomes the
+  field's path. Non-archive selections behave exactly as
+  before; the PKG queue is untouched. A corrupt archive,
+  or one with no matching files, is logged and shown in a
+  warning dialog ("Some archives were skipped" / "Could
+  not use that file") -- no traceback, no silent no-op.
+  The smoke hook gained `act_dat_archive` /
+  `idps_hex_archive` scenario keys that drive the same
+  `_set_console_file()`, and records `input_errors`.
+- **Bare-machine dependency story:** no new system-level
+  dependency. py7zr 1.1.4 and its dependency set (pyppmd,
+  bcj, Cryptodome, multivolumefile, inflate64, brotli,
+  texttable, backports-zstd, psutil) are copied from the
+  family build venv into the AppImage by
+  `build-appimage.sh`, and `requirements.txt` gained
+  `py7zr>=0.20` (PopFE's pin) for source/Windows installs
+  -- pip pulls psutil in as py7zr's own dependency there.
+  Today's netshare `_host_env()` glib fix is untouched
+  (verified byte-identical in the shipped packages).
+- **README** documents the archive input.
+
+**Two build gaps the proofs caught and closed.**
+
+- *libEGL.so.1:* this VM has no system libEGL, so the
+  build's ldd closure copied nothing and the first
+  rebuilt AppImage could not start (QtWidgets links
+  libEGL). The 2026-12-09 build carried Ubuntu's
+  libEGL from its build environment. `build-assets/
+  libEGL.so.1` now vendors that exact library (Ubuntu
+  libEGL.so.1.1.0 from recomp-node2, same distro family,
+  71,840 B, sha256 `6fa3af4903be9ce007f56f0a0cd2fff0
+  1d6500b5eecb59df13c93f17c2059341`), and the build
+  script copies it in whenever the closure misses it.
+  Post-build audit: no unresolved libraries remain for
+  the bundled python / QtWidgets / QtGui.
+- *psutil:* py7zr 1.1.4 imports psutil at extraction
+  time; the first smoke7 run's .7z picks failed with
+  exactly that (surfaced cleanly by the new error path,
+  and the .zip pick queued normally). psutil 7.2.2 was
+  added to the bundle set and the smoke rerun is clean.
+
+**Proof.**
+
+- **Existing tests:** `tests/test_netshare.py` -- 5/5
+  pass, unmodified.
+- **New `tests/test_archive_input.py`** (module level,
+  6/6): zip and 7z extract into `cache/archive-scratch`
+  (never into the source folder); .raps found at any
+  depth with contents intact; act.dat + idps.hex resolve
+  from one archive; an archive with no matching files
+  yields empty finds; a corrupt archive raises a plain
+  ArchiveError and leaves no partial extraction; a
+  zip-slip member is refused. Every source archive's
+  sha256 is asserted unchanged in tearDown.
+- **New `tests/test_archive_gui.py`** (headless, offscreen,
+  3/3): drives the real MainWindow's `add_paths()` /
+  `_set_console_file()` with the archives placed under
+  `/tmp/resigner-fake-share-<pid>` -- a non-home path
+  standing in for the mounted share. The .zip (2 raps,
+  one nested) and .7z (1 rap) queue all 3 raps from local
+  scratch; one .7z holding both console files resolves
+  act.dat and idps.hex; the empty/corrupt/no-act.dat
+  cases record plain errors in `_last_input_errors` and
+  change nothing; source hashes asserted unchanged.
+- **Packaged smoke7** (proof/smoke7, the shipped
+  AppImage, extract-and-run, offscreen, fresh data dir):
+  the archives live on a fake share at
+  `/tmp/resigner-smoke7-share/`. Carried setup 0.3 s;
+  `act_dat_archive` + `idps_hex_archive` (one console.7z)
+  resolved both console files into archive-scratch;
+  raps.zip + raps.7z queued 3 raps from scratch;
+  `input_errors: []`; Generate signed all 3
+  (`rifs_made: 3`, all statuses done) and stopped at the
+  installer step with the standing python2.7 reason (VM
+  caveat, unchanged); exit 0. The three share archives'
+  sha256s after two full runs are byte-identical to
+  before -- the share side was only ever read.
+- The patched/added modules are verified present and
+  byte-identical to source inside both rebuilt packages.
+
+**Deliverables (this feature).**
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `PS3XploitResignerGUI-x86_64.AppImage` | 108,885,184 B | `ac86c200062ca75b8bc6ccb6e135bc3390d5e4797b0b7746a10fc7ba343cff34` |
+| `PS3XploitResignerGUI-Windows.zip` | 7,734,810 B | `11724e697301c989bd6d4e4691ac6c95dc277d9882b945b3b73a6014170c01f3` |
+
+(Supersedes the 2026-12-09 glib-fix build: AppImage
+104,518,848 B / `2eda9380...`; Windows zip 7,734,054 B /
+`6d372849...`. The AppImage's growth is the bundled
+py7zr dependency set.) Windows package is code-verified
+only, as before. The python2.7 caveat for the
+installer-package step is unchanged. Not published.
+
+---
+
+## Addendum — 2026-12-09: Add Folder now digs into archives
+
+**Duane's field report (2026-12-09, on the archive-input
+build above):** "i picked the folder for the zips and
+nothing gets added." He used the RAP queue's **Add Folder**
+on the folder holding his zipped .raps; the queue stayed
+empty and the app said nothing.
+
+**Cause.** Archive support had been added to the Add Files
+picker and the act.dat / idps.hex pickers, but
+`add_folder()` still collected only loose .rap files, and
+only at the folder's top level. A folder of archives yielded
+zero candidates, and the only feedback was a log line.
+
+**Fix (app/main.py only; archive_input and the netshare
+glib fix untouched).**
+
+- New `_scan_rap_folder()`: every loose .rap AND every
+  .zip/.7z under the picked folder, at any depth. The
+  archives go through the existing `add_paths()` expansion,
+  so they extract to local scratch (source read-only) and
+  every .rap inside is queued — exactly the Add Files
+  behavior. A mixed folder (loose .raps + archives) queues
+  everything.
+- If a folder yields nothing at all, `add_folder()` logs
+  "No .rap files or archives containing .rap files were
+  found in that folder (<path>)" and leaves it in
+  `_last_folder_note`; `_pick_folder()` shows it in a
+  "Nothing added" warning dialog, and shows the
+  "Some archives were skipped" dialog when a folder's
+  archives produced errors — never a silent no-op.
+- The PKG queue's folder flow is unchanged (top-level
+  loose .pkg files), as is all single-file/archive
+  behavior from the previous build.
+- The smoke hook gained a `rap_folders` scenario key that
+  drives `add_folder()` and folds its errors/note into the
+  recorded `input_errors`.
+- README updated: Add Folder queues loose .raps plus the
+  .raps inside the folder's archives, at any depth.
+
+**Proof.**
+
+- **Existing tests, run per-module as before:**
+  `tests/test_netshare.py` 5/5, `tests/test_archive_input.py`
+  6/6 — both unmodified, both pass.
+- **`tests/test_archive_gui.py` extended (6/6):** three new
+  headless tests drive the real MainWindow's `add_folder()`
+  with folders under `/tmp/resigner-fake-share-<pid>` (the
+  non-home share stand-in). A folder containing ONLY a .zip
+  (2 raps, one nested) and a .7z (1 rap) queues all 3 from
+  local scratch; a mixed folder queues the loose rap (in
+  place) plus the archived rap (from scratch); an empty
+  folder adds 0, changes nothing, and leaves the plain
+  "No .rap files or archives containing .rap files were
+  found in that folder" note, also present in the session
+  log. Folder-test queue entries are removed afterwards so
+  the pre-existing tests still see only their own entries.
+  All source archives' sha256s asserted unchanged in
+  tearDown. (Note: the suite must be run per-module —
+  `unittest discover` in one process makes
+  test_archive_input's module-level data-dir assignment win
+  over test_archive_gui's; that interplay predates this
+  change and fails the same way on the previous build.)
+- **Packaged smoke8** (proof/smoke8, the shipped AppImage,
+  extracted, offscreen, fresh data dir): the scenario picks
+  act.dat + idps.hex from one console.7z on a fake share
+  and adds ONE folder (`raps-folder/`) containing only
+  folder-raps.zip + folder-raps.7z. Carried setup 0.3 s;
+  both console files resolved into archive-scratch; the
+  folder add queued all 3 raps from local scratch;
+  `input_errors: []`; Generate signed all 3
+  (`rifs_made: 3`, all statuses done) and stopped at the
+  installer step with the standing python2.7 reason (VM
+  caveat, unchanged); exit 0. The three share archives'
+  sha256s after the run are byte-identical to before.
+  (Smoke-running note: this VM's /tmp is a 512 MB tmpfs
+  that was full, which silently truncated an
+  --appimage-extract into it and made the app look dead;
+  the extraction was redone under proof/smoke8/ and the
+  extracted main.py verified byte-identical to source
+  before the run. The patched main.py is likewise verified
+  byte-identical inside both shipped packages.)
+
+**Deliverables (this fix).**
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `PS3XploitResignerGUI-x86_64.AppImage` | 108,885,184 B | `abeaabb93ae870640b43d88dfd433b6e770ec80d54554ad536224425e0b62002` |
+| `PS3XploitResignerGUI-Windows.zip` | 7,734,895 B | `7668539e4b61733d8d3ab6d7348b03f62912674c5ba4638ef49a0e6fd1397b04` |
+
+(Supersedes the 2026-12-09 archive-input build: AppImage
+108,885,184 B / `ac86c200...`; Windows zip 7,734,810 B /
+`11724e69...`. The Windows zip's entry set is identical to
+the previous one — 11 files, only app/main.py and README
+changed.) Windows package is code-verified only, as
+before. The python2.7 caveat for the installer-package
+step is unchanged. Not published.
+
+---
+
+## Addendum — 2026-12-10: local picker buttons dead on KDE (Duane's field report)
+
+**Report:** on the `abeaabb9` build, the network-share picks worked
+but the local **Add Files...** / **Add Folder...** buttons did
+nothing when clicked (Duane's Kubuntu). Diagnosis (code-level; the
+VM has no KDE portal to reproduce against): the local pickers used
+Qt's STATIC native `QFileDialog` calls, which inside an AppImage on
+KDE depend on host platform-theme/portal services and can fail
+silently — and they were handed `settings["last_add_dir"]`, which
+can be an empty or stale path (e.g. a since-unmounted share). The
+network picks route into the same picker methods but pass a real,
+freshly mounted path, which fits them working. Both candidate
+causes are closed by this fix; Duane's click on his Kubuntu is the
+final verdict.
+
+**Fix (`app/main.py` only):**
+- All four local picker call sites (`_browse_console`,
+  `_browse_output`, `_pick_files`, `_pick_folder`) now pass
+  `options=QFileDialog.Option.DontUseNativeDialog` — Qt's built-in
+  dialog, no host portal/theme dependency.
+- New `_dialog_start()` helper: the picker's start dir always
+  exists (remembered dir if still a directory, a file's parent,
+  else the home folder).
+
+**Proofs:**
+- `tests/test_picker_buttons.py` (new) 3/3: clicks the REAL
+  Add Files / Add Folder buttons, waits for the dialog, asserts
+  it carries DontUseNativeDialog, feeds it a file/folder, and
+  asserts the RAP queue populates — including one click with
+  `last_add_dir` set to a nonexistent path. `_dialog_start`
+  fallbacks unit-tested.
+- Existing suites per-module, unmodified: test_netshare 5/5,
+  test_archive_input 6/6, test_archive_gui 6/6.
+- **Packaged smoke9** (proof/smoke9, shipped AppImage extracted,
+  offscreen, fresh data dir): console files resolved from one
+  console.7z; one folder add queued all 3 raps from local
+  scratch; all 3 signed (`signed_act.dat` written 3x, statuses
+  done); stop reason is the standing python2.7 caveat; share
+  archives byte-identical after; exit 0.
+- Packaged `main.py` byte-identical to source in both packages.
+
+**Deliverables (this fix).**
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `PS3XploitResignerGUI-x86_64.AppImage` | 108,885,184 B | `cb43857fd510176927b81e7160f8c968ac1facffd8eb8ec58437045eb8ef3960` |
+| `PS3XploitResignerGUI-Windows.zip` | 7,735,323 B | `b6e98720e9a6025185d3309fe6ed6da0af6d498cde1a939d150d3f3ca51eff94` |
+
+(Supersedes the 2026-12-09 folder-archive build: AppImage
+`abeaabb9...`; Windows zip `7668539e...`, kept at
+`proof/PS3XploitResignerGUI-Windows.prev-7668539e.zip`.)
+Windows package is code-verified only, as before. The python2.7
+caveat for the installer-package step is unchanged. Not published.

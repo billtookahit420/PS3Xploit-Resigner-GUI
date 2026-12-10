@@ -111,6 +111,41 @@ def find_mount(server, share):
     return None
 
 
+def _host_env():
+    """Environment for HOST binaries (gio) spawned from
+    inside the AppImage. 2026-12-09: AppRun puts the
+    AppImage's bundled usr/lib first on LD_LIBRARY_PATH,
+    and the bundled libgio is OLDER than the host's, so
+    the host gio loads the bundled libgio and dies on a
+    symbol it needs that the bundled copy lacks -- seen
+    in the field on Duane's Kubuntu: "gio: symbol lookup
+    error: gio: undefined symbol:
+    g_unix_mount_entry_get_options", and the share never
+    mounts. Host binaries must load host libraries, so
+    copy the environment and strip every LD_LIBRARY_PATH
+    entry that lives inside the AppImage (under $APPDIR,
+    or under a /.mount_* mount dir); drop the variable
+    entirely when nothing is left."""
+    env = dict(os.environ)
+    raw = env.get("LD_LIBRARY_PATH")
+    if raw:
+        appdir = env.get("APPDIR", "")
+        kept = []
+        for entry in raw.split(":"):
+            if not entry:
+                continue
+            if appdir and entry.startswith(appdir):
+                continue
+            if "/.mount_" in entry:
+                continue
+            kept.append(entry)
+        if kept:
+            env["LD_LIBRARY_PATH"] = ":".join(kept)
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def _is_already_mounted(out):
     """True when gio's output says the location is already
     mounted. That is a SUCCESS state (the share is already
@@ -130,7 +165,7 @@ def _gio_list_smb_uris():
     try:
         proc = subprocess.run(
             ["gio", "mount", "-l"], capture_output=True,
-            text=True, timeout=15)
+            text=True, timeout=15, env=_host_env())
     except (OSError, subprocess.SubprocessError):
         return []
     return re.findall(r"smb://\S+", proc.stdout or "")
@@ -221,7 +256,7 @@ def _gio_mount(url, username, password, timeout=90):
     master, slave = pty.openpty()
     proc = subprocess.Popen(
         ["gio", "mount", url], stdin=slave, stdout=slave,
-        stderr=slave, close_fds=True)
+        stderr=slave, close_fds=True, env=_host_env())
     os.close(slave)
     buf = b""
     answered = 0

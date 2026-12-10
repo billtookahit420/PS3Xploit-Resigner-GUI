@@ -10,6 +10,19 @@ most often used for — the **RAP → RIF** flow:
 1. Pick your console's **act.dat** and **idps.hex**.
 2. Queue the **.rap** files for the games you are adding
    (files, a whole folder, or straight off a network share).
+
+Both the console files and the .rap queue also accept
+**.zip / .7z archives**: if your files sit inside an archive
+— Duane's do, in a folder on his server — pick the archive
+and the app unpacks it to a local scratch folder and uses
+the files inside. The archive itself is only read, never
+modified, and nothing is ever unpacked back onto a share.
+**Add Folder** works the same way for the .rap queue: point
+it at a folder and it queues the loose .rap files plus every
+.rap inside the folder's archives, at any depth — a folder
+full of zipped .raps is all you need. If a folder holds
+nothing usable, the app says so instead of silently adding
+nothing.
 3. Pick an output folder and press **Generate**.
 4. Install the resulting
    **PKG_RIF-INSTALLER.pkg_signed.pkg** on your PS3 — the

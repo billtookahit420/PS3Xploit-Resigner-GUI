@@ -2,7 +2,10 @@
 
 The one job this app does: the PS3Xploit Resigner's RAP -> RIF
 flow. Pick your console's act.dat and idps.hex, queue the .rap
-files for the games you are adding, and Generate produces the
+files for the games you are adding (loose, or inside a
+.zip/.7z -- archives are unpacked to local scratch
+automatically, the archive itself is never modified), and
+Generate produces the
 signed RIF installer package (PKG_RIF-INSTALLER.pkg_signed.pkg)
 that you install on the PS3 to register the licenses. An
 optional checkbox also resigns queued .pkg files (DEBUG ->
@@ -24,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import archive_input  # noqa: E402
 import netshare  # noqa: E402
 import resigner_engine as engine  # noqa: E402
 
@@ -294,6 +298,8 @@ class MainWindow(QMainWindow):
         status_bar.addPermanentWidget(self.progress_bar)
 
         self._smoke_cfg = None
+        self._last_input_errors = []
+        self._last_folder_note = None
         self._apply_settings()
         self._restore_state()
         self._restore_session_log()
@@ -530,10 +536,49 @@ class MainWindow(QMainWindow):
         if not self._restoring:
             self._save_state()
 
+    def _expand_archive_inputs(self, paths):
+        """Replace every .zip/.7z in `paths` with the .rap
+        files extracted from it (archive_input handles the
+        local scratch; the source archive is only read --
+        it may live on a mounted network share). Problems
+        are logged and collected in _last_input_errors for
+        the caller to surface -- never a traceback, never a
+        silent no-op."""
+        out = []
+        for raw in paths:
+            p = Path(raw)
+            if not (p.is_file()
+                    and archive_input.is_archive(p)):
+                out.append(raw)
+                continue
+            try:
+                dest = archive_input.extract_archive(
+                    p, log=self.log)
+            except archive_input.ArchiveError as e:
+                self.log("Archive skipped: %s" % e)
+                self._last_input_errors.append(str(e))
+                continue
+            raps = archive_input.find_files(dest, ".rap")
+            if not raps:
+                msg = ("no .rap files found inside %s -- "
+                       "nothing was queued from it" % p.name)
+                self.log("Archive skipped: %s" % msg)
+                self._last_input_errors.append(msg)
+                continue
+            self.log("Queued %d .rap file(s) from %s"
+                     % (len(raps), p.name))
+            out.extend(str(r) for r in raps)
+        return out
+
     def add_paths(self, queue, paths):
         """Append files to a queue (dialogs and the smoke
-        hook both come through here)."""
+        hook both come through here). For the RAP queue,
+        .zip/.7z inputs are extracted to local scratch
+        first and the .rap files inside are queued."""
         ext = ".rap" if queue == "rap" else ".pkg"
+        self._last_input_errors = []
+        if queue == "rap":
+            paths = self._expand_archive_inputs(paths)
         added = 0
         for p in paths:
             p = str(p)
@@ -550,10 +595,48 @@ class MainWindow(QMainWindow):
                             % added)
         return added
 
+    def _scan_rap_folder(self, folder):
+        """Every loose .rap and every .zip/.7z archive under
+        `folder`, at any depth, sorted. The archives come
+        back as paths; add_paths() extracts them into local
+        scratch (the source archive is only read)."""
+        try:
+            return sorted(
+                str(p) for p in Path(folder).rglob("*")
+                if p.is_file()
+                and (p.suffix.lower() == ".rap"
+                     or archive_input.is_archive(p)))
+        except OSError:
+            return []
+
     def add_folder(self, queue, folder):
-        """Add every matching file at the TOP level of a
-        folder (the engine's own input folders are flat)."""
+        """Add a folder's contents to a queue.
+
+        RAP queue: the folder is scanned RECURSIVELY for
+        loose .rap files AND .zip/.7z archives (Duane's
+        field flow: a folder -- often on a network share --
+        full of zipped .raps). The archives are expanded by
+        add_paths() exactly like Add Files picks, so a mixed
+        folder queues everything. If the folder yields
+        nothing at all, the plain reason is logged and left
+        in _last_folder_note for _pick_folder() to show --
+        never a silent no-op.
+
+        PKG queue: unchanged -- every .pkg at the TOP level
+        of the folder (the engine's own input folders are
+        flat)."""
+        self._last_folder_note = None
         ext = ".rap" if queue == "rap" else ".pkg"
+        if queue == "rap":
+            found = self._scan_rap_folder(folder)
+            if not found:
+                self._last_folder_note = (
+                    "No .rap files or archives containing "
+                    ".rap files were found in that folder "
+                    "(%s)" % folder)
+                self.log(self._last_folder_note)
+                return 0
+            return self.add_paths(queue, found)
         try:
             files = sorted(
                 str(p) for p in Path(folder).iterdir()
@@ -579,17 +662,83 @@ class MainWindow(QMainWindow):
             self._save_state()
 
     # ------------------------------------------------ pickers
+    def _set_console_file(self, key, path):
+        """Point a console-file field (act_dat / idps_hex)
+        at `path`, which may be the file itself or a
+        .zip/.7z containing it (extracted to local scratch
+        by archive_input; the archive is only read, so it
+        may live on a mounted network share). Returns True
+        on success; on failure the reason is logged and
+        left in _last_input_errors, and the field is left
+        unchanged."""
+        label = "act.dat" if key == "act_dat" else "idps.hex"
+        self._last_input_errors = []
+        p = Path(path)
+        if archive_input.is_archive(p):
+            try:
+                dest = archive_input.extract_archive(
+                    p, log=self.log)
+            except archive_input.ArchiveError as e:
+                self.log("Archive skipped: %s" % e)
+                self._last_input_errors.append(str(e))
+                return False
+            found = archive_input.find_named(dest, label)
+            if not found:
+                msg = ("no %s found inside %s"
+                       % (label, p.name))
+                self.log("Archive skipped: %s" % msg)
+                self._last_input_errors.append(msg)
+                return False
+            path = str(found[0])
+            self.log("Using the %s from inside %s"
+                     % (label, p.name))
+        getattr(self, key + "_edit").setText(str(path))
+        self._save_settings()
+        return True
+
+    @staticmethod
+    def _dialog_start(start):
+        """A start dir for the file pickers that always
+        exists. The remembered last_add_dir can be empty or
+        point at a since-unmounted share; a native dialog
+        handed a bad start dir can fail to appear at all
+        (Duane's field report, 2026-12-09: the local Add
+        Files / Add Folder buttons did nothing while the
+        network-share picks, which pass a real mounted
+        path, worked). Fall back to the home folder."""
+        if start:
+            p = Path(start)
+            if p.is_dir():
+                return str(p)
+            if p.is_file():
+                return str(p.parent)
+        return str(Path.home())
+
+    # Local pickers use Qt's built-in dialog, never the
+    # native one (DontUseNativeDialog, 2026-12-09): inside
+    # an AppImage on KDE the native dialog depends on the
+    # host platform-theme / portal services and can die
+    # silently -- the click lands and no picker appears.
+    _DIALOG_OPTS = QFileDialog.Option.DontUseNativeDialog
+
     def _browse_console(self, key, start=None):
         label = "act.dat" if key == "act_dat" else "idps.hex"
         if start is None:
             start = self.settings.get("last_add_dir", "")
         path, _ = QFileDialog.getOpenFileName(
-            self, "Choose your %s" % label, start,
-            "%s (%s);;All files (*)" % (label, label))
+            self, "Choose your %s" % label,
+            self._dialog_start(start),
+            "%s (%s *.zip *.7z);;All files (*)"
+            % (label, label), options=self._DIALOG_OPTS)
         if path:
             self.settings["last_add_dir"] = str(
                 Path(path).parent)
-            getattr(self, key + "_edit").setText(path)
+            if not self._set_console_file(key, path):
+                QMessageBox.warning(
+                    self, "Could not use that file",
+                    self._last_input_errors[-1]
+                    if self._last_input_errors
+                    else "That file could not be used.")
             self._save_settings()
 
     def _browse_output(self, start=None):
@@ -597,32 +746,55 @@ class MainWindow(QMainWindow):
             start = self.output_edit.text().strip() \
                 or self.settings.get("last_add_dir", "")
         folder = QFileDialog.getExistingDirectory(
-            self, "Choose the output folder", start)
+            self, "Choose the output folder",
+            self._dialog_start(start),
+            options=self._DIALOG_OPTS)
         if folder:
             self.output_edit.setText(folder)
             self._save_settings()
 
     def _pick_files(self, queue, start=None):
-        ext = "*.rap" if queue == "rap" else "*.pkg"
-        label = "RAP" if queue == "rap" else "PKG"
+        if queue == "rap":
+            filt = ("RAP files and archives "
+                    "(*.rap *.zip *.7z);;RAP files (*.rap);;"
+                    "Archives (*.zip *.7z);;All files (*)")
+            label = "RAP"
+        else:
+            filt = "PKG files (*.pkg);;All files (*)"
+            label = "PKG"
         if start is None:
             start = self.settings.get("last_add_dir", "")
         files, _ = QFileDialog.getOpenFileNames(
-            self, "Add %s files" % label, start,
-            "%s files (%s);;All files (*)" % (label, ext))
+            self, "Add %s files" % label,
+            self._dialog_start(start), filt,
+            options=self._DIALOG_OPTS)
         if files:
             self.settings["last_add_dir"] = str(
                 Path(files[0]).parent)
             self.add_paths(queue, files)
+            if self._last_input_errors:
+                QMessageBox.warning(
+                    self, "Some archives were skipped",
+                    "\n\n".join(self._last_input_errors))
 
     def _pick_folder(self, queue, start=None):
         if start is None:
             start = self.settings.get("last_add_dir", "")
         folder = QFileDialog.getExistingDirectory(
-            self, "Add a folder of files", start)
+            self, "Add a folder of files",
+            self._dialog_start(start),
+            options=self._DIALOG_OPTS)
         if folder:
             self.settings["last_add_dir"] = folder
             self.add_folder(queue, folder)
+            if self._last_folder_note:
+                QMessageBox.warning(
+                    self, "Nothing added",
+                    self._last_folder_note)
+            elif self._last_input_errors:
+                QMessageBox.warning(
+                    self, "Some archives were skipped",
+                    "\n\n".join(self._last_input_errors))
 
     def _add_rap_files(self, start=None):
         self._pick_files("rap", start)
@@ -1015,11 +1187,29 @@ class MainWindow(QMainWindow):
                 self.act_dat_edit.setText(cfg["act_dat"])
             if cfg.get("idps_hex"):
                 self.idps_hex_edit.setText(cfg["idps_hex"])
+            if cfg.get("act_dat_archive"):
+                self._set_console_file(
+                    "act_dat", cfg["act_dat_archive"])
+            if cfg.get("idps_hex_archive"):
+                self._set_console_file(
+                    "idps_hex", cfg["idps_hex_archive"])
+            self._smoke_state["act_dat_final"] = \
+                self.act_dat_edit.text()
+            self._smoke_state["idps_hex_final"] = \
+                self.idps_hex_edit.text()
             if cfg.get("output_dir"):
                 self.output_edit.setText(cfg["output_dir"])
             if cfg.get("resign_pkgs"):
                 self.resign_check.setChecked(True)
             self.add_paths("rap", cfg.get("raps", []))
+            input_errors = list(self._last_input_errors)
+            for folder in cfg.get("rap_folders", []):
+                self.add_folder("rap", folder)
+                input_errors.extend(self._last_input_errors)
+                if self._last_folder_note:
+                    input_errors.append(
+                        self._last_folder_note)
+            self._smoke_state["input_errors"] = input_errors
             self.add_paths("pkg", cfg.get("pkgs", []))
             self._smoke_state["queue_after_adds"] = \
                 self._smoke_snapshot()

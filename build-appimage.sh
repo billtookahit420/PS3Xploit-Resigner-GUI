@@ -36,6 +36,29 @@ cp -r "$VENV_SP/PySide6" "$VENV_SP/shiboken6" \
 cp -r "$VENV_SP"/PySide6-*.dist-info "$VENV_SP"/shiboken6-*.dist-info \
       "$APPDIR/usr/lib/python3.12/site-packages/" 2>/dev/null || true
 
+# py7zr + its dependency set from the same venv (.7z archive
+# input, added 2026-12-09 -- the bare-machine rule: no new
+# system-level dependency, the packages ride inside the
+# AppImage like PopFE's do).
+for pkg in py7zr pyppmd bcj Cryptodome multivolumefile \
+           inflate64 backports psutil; do
+    cp -r "$VENV_SP/$pkg" \
+          "$APPDIR/usr/lib/python3.12/site-packages/"
+done
+cp "$VENV_SP/texttable.py" "$VENV_SP/brotli.py" \
+   "$VENV_SP"/_brotli*.so \
+   "$APPDIR/usr/lib/python3.12/site-packages/"
+cp -r "$VENV_SP"/py7zr-*.dist-info "$VENV_SP"/pyppmd-*.dist-info \
+      "$VENV_SP"/pybcj-*.dist-info \
+      "$VENV_SP"/pycryptodomex-*.dist-info \
+      "$VENV_SP"/multivolumefile-*.dist-info \
+      "$VENV_SP"/inflate64-*.dist-info \
+      "$VENV_SP"/texttable-*.dist-info \
+      "$VENV_SP"/brotli-*.dist-info \
+      "$VENV_SP"/backports_zstd-*.dist-info \
+      "$VENV_SP"/psutil-*.dist-info \
+      "$APPDIR/usr/lib/python3.12/site-packages/" 2>/dev/null || true
+
 # Prune the Qt modules this app never touches (it imports
 # QtCore/QtGui/QtWidgets only): WebEngine, Quick/QML, 3D,
 # Charts, Multimedia and friends are most of the wheel's
@@ -64,6 +87,12 @@ EXCLUDE='^(libc|libm|libdl|libpthread|librt|libresolv|libutil|ld-linux)'
     ldd /usr/bin/python3.12
     find "$APPDIR/usr/lib/python3.12/site-packages/PySide6" \
          "$APPDIR/usr/lib/python3.12/site-packages/shiboken6" \
+         "$APPDIR/usr/lib/python3.12/site-packages/pyppmd" \
+         "$APPDIR/usr/lib/python3.12/site-packages/bcj" \
+         "$APPDIR/usr/lib/python3.12/site-packages/Cryptodome" \
+         "$APPDIR/usr/lib/python3.12/site-packages/inflate64" \
+         "$APPDIR/usr/lib/python3.12/site-packages/psutil" \
+         "$APPDIR/usr/lib/python3.12/site-packages/backports" \
          -name "*.so*" -type f -exec ldd {} + 2>/dev/null
 } | grep -oE '/[^ ]+\.so[^ ]*' | sort -u | while read -r lib; do
     base="$(basename "$lib")"
@@ -75,6 +104,19 @@ EXCLUDE='^(libc|libm|libdl|libpthread|librt|libresolv|libutil|ld-linux)'
     fi
     cp -L "$lib" "$APPDIR/usr/lib/$base"
 done
+
+# libEGL.so.1: QtWidgets links it, but this build VM has no
+# system libEGL for the closure above to copy (ldd just says
+# "not found"), which leaves the packaged app unable to
+# start anywhere the host also lacks it. A vendored copy
+# (Ubuntu's libEGL.so.1.1.0, from recomp-node2 -- same
+# distro family; build-assets/libEGL.so.1, sha256
+# 6fa3af4903be9ce007f56f0a0cd2fff01d6500b5eecb59df13c93f1
+# 7c2059341) fills the gap whenever the closure missed it.
+# The 2026-12-09 build carried it the same way.
+if [ ! -e "$APPDIR/usr/lib/libEGL.so.1" ]; then
+    cp "$PROJ/build-assets/libEGL.so.1" "$APPDIR/usr/lib/"
+fi
 
 # The app itself
 cp -r "$PROJ/src/PS3XploitResignerGUI/app" \
